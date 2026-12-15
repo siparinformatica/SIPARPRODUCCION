@@ -49,9 +49,13 @@ class _BancardCheckoutViewState extends State<BancardCheckoutView> {
             if (mounted) setState(() => _isLoading = false);
           },
           onNavigationRequest: (request) {
+            final uri = Uri.tryParse(request.url);
             final url = request.url.toLowerCase();
+
             if (url.contains('/bancard/return')) {
-              if (mounted) Navigator.pop(context, true);
+              final status = uri?.queryParameters['status']?.trim();
+              final isFail = status == 'add_new_card_fail';
+              if (mounted) Navigator.pop(context, !isFail);
               return NavigationDecision.prevent;
             }
             if (url.contains('/bancard/cancel')) {

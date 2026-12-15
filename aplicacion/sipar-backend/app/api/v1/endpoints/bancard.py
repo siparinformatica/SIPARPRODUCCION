@@ -299,7 +299,6 @@ def get_user_cards(
         "public_key": settings.BANCARD_PUBLIC_KEY,
         "operation": {
             "token": token,
-            "extra_response_attributes": ["cards.bancard_proccesed"],
         },
     }
 
@@ -309,8 +308,13 @@ def get_user_cards(
         timeout=20,
     )
     data = res.json()
+    print(f"[BANCARD GET CARDS] env={settings.BANCARD_ENV} user_id={user_id} status={res.status_code} data={data}")
+
     if res.status_code != 200 or data.get("status") != "success":
-        return {"status": "success", "cards": []}
+        raise HTTPException(
+            status_code=400,
+            detail=data.get("messages") or data,
+        )
 
     return {"status": "success", "cards": data.get("cards", [])}
 

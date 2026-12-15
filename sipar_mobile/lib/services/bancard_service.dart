@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:dio/dio.dart';
 import '../core/api_client.dart';
 import '../models/bancard_models.dart';
@@ -17,11 +18,18 @@ class BancardService {
   static Future<List<BancardCard>> getUserCards() async {
     try {
       final res = await ApiClient.dio.get('/api/v1/bancard/cards');
+      debugPrint('[BANCARD CARDS OK] ${res.data}');
       final list = res.data['cards'] as List<dynamic>? ?? [];
       return list
           .map((e) => BancardCard.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
-    } catch (_) {
+    } on DioException catch (e) {
+      debugPrint(
+        '[BANCARD CARDS ERROR] ${e.response?.statusCode} -> ${e.response?.data}',
+      );
+      return [];
+    } catch (e) {
+      debugPrint('[BANCARD CARDS PARSE] $e');
       return [];
     }
   }
