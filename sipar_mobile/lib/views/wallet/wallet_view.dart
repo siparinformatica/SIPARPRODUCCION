@@ -10,6 +10,9 @@ import '../../services/bancard_service.dart';
 import 'bancard_checkout_view.dart';
 import 'widgets/bancard_widgets.dart';
 
+typedef _CheckoutResult = Map<String, dynamic>;
+typedef _TxMap = Map<String, dynamic>;
+
 class WalletView extends StatefulWidget {
   const WalletView({super.key});
 
@@ -22,7 +25,7 @@ class _WalletViewState extends State<WalletView> {
   double _balancePyg = 0.0;
   bool _isLoading = true;
   bool _isBancardBusy = false;
-  List<Map<String, dynamic>> _items = [];
+  List<_TxMap> _items = [];
   List<BancardCard> _cards = [];
 
   @override
@@ -36,7 +39,15 @@ class _WalletViewState extends State<WalletView> {
     setState(() => _isLoading = true);
 
     try {
-      final cardsFuture = BancardService.getUserCards();
+      final cardsFuture = () async {
+        try {
+          return await BancardService.getUserCards();
+        } catch (e) {
+          debugPrint('[BANCARD CARDS ERROR] $e');
+          return _cards;
+        }
+      }();
+
       final results = await Future.wait([
         ApiClient.dio.get('/api/v1/wallet/balance'),
         ApiClient.dio.get('/api/v1/transactions/me?limit=50'),
@@ -49,7 +60,7 @@ class _WalletViewState extends State<WalletView> {
               .toDouble();
       final txList = results[1].data as List<dynamic>? ?? [];
 
-      final List<Map<String, dynamic>> mapped = [];
+      final List<_TxMap> mapped = [];
 
       for (final item in txList) {
         final tx = Map<String, dynamic>.from(item as Map);
@@ -80,7 +91,8 @@ class _WalletViewState extends State<WalletView> {
           _isLoading = false;
         });
       }
-    } catch (_) {
+    } catch (e) {
+      debugPrint('[WALLET LOAD ERROR] $e');
       if (mounted) setState(() => _isLoading = false);
     }
   }
@@ -291,7 +303,7 @@ class _WalletViewState extends State<WalletView> {
           aliasToken: card.aliasToken,
         );
         if (result.session3ds != null && mounted) {
-          final done = await Navigator.push<bool>(
+          final done = await Navigator.push<_CheckoutResult>(
             context,
             MaterialPageRoute(
               builder: (_) => BancardCheckoutView(
@@ -302,9 +314,20 @@ class _WalletViewState extends State<WalletView> {
               ),
             ),
           );
-          if (done == true && result.session3ds!.shopProcessId != null) {
+          if (done?['ok'] == true && result.session3ds!.shopProcessId != null) {
             receipt = await BancardService.getConfirmation(
               result.session3ds!.shopProcessId!,
+            );
+          } else if (done != null && mounted) {
+            final desc = (done['description']?.toString().isNotEmpty ?? false)
+                ? done['description'].toString()
+                : 'No se pudo completar la verificación de seguridad (${done['status'] ?? "cancelado"}).';
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                backgroundColor: SiparColors.red,
+                behavior: SnackBarBehavior.floating,
+                content: Text(desc),
+              ),
             );
           }
         } else {
@@ -313,7 +336,7 @@ class _WalletViewState extends State<WalletView> {
       } else {
         final session = await BancardService.createSingleBuy(amountPyg: amount);
         if (!mounted) return;
-        final done = await Navigator.push<bool>(
+        final done = await Navigator.push<_CheckoutResult>(
           context,
           MaterialPageRoute(
             builder: (_) => BancardCheckoutView(
@@ -324,9 +347,20 @@ class _WalletViewState extends State<WalletView> {
             ),
           ),
         );
-        if (done == true && session.shopProcessId != null) {
+        if (done?['ok'] == true && session.shopProcessId != null) {
           receipt = await BancardService.getConfirmation(
             session.shopProcessId!,
+          );
+        } else if (done != null && mounted) {
+          final desc = (done['description']?.toString().isNotEmpty ?? false)
+              ? done['description'].toString()
+              : 'No se pudo completar el pago (${done['status'] ?? "cancelado"}).';
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: SiparColors.red,
+              behavior: SnackBarBehavior.floating,
+              content: Text(desc),
+            ),
           );
         }
       }
@@ -361,7 +395,7 @@ class _WalletViewState extends State<WalletView> {
     try {
       final session = await BancardService.requestNewCard();
       if (!mounted) return;
-      final ok = await Navigator.push<bool>(
+      final res = await Navigator.push<_CheckoutResult>(
         context,
         MaterialPageRoute(
           builder: (_) => BancardCheckoutView(
@@ -372,15 +406,34 @@ class _WalletViewState extends State<WalletView> {
           ),
         ),
       );
-      if (ok == true && mounted) {
+      if (!mounted) return;
+      if (res?['ok'] == true) {
+        await _loadWalletAndTransactions();
+        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            backgroundColor: SiparColors.green,
+          SnackBar(
+            backgroundColor: _cards.isNotEmpty
+                ? SiparColors.green
+                : SiparColors.red,
             behavior: SnackBarBehavior.floating,
-            content: Text('Tarjeta registrada. Actualizando listado...'),
+            content: Text(
+              _cards.isNotEmpty
+                  ? 'Tarjeta registrada correctamente.'
+                  : 'Bancard no devolvió tarjetas registradas (status: ${res?['status'] ?? "sin status"}).',
+            ),
           ),
         );
-        await _loadWalletAndTransactions();
+      } else if (res != null) {
+        final desc = (res['description']?.toString().isNotEmpty ?? false)
+            ? res['description'].toString()
+            : 'No se pudo registrar la tarjeta (${res['status'] ?? "cancelado"}).';
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: SiparColors.red,
+            behavior: SnackBarBehavior.floating,
+            content: Text(desc),
+          ),
+        );
       }
     } catch (e) {
       if (mounted) {

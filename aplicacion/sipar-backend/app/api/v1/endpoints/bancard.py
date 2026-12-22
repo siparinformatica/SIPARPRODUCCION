@@ -1,8 +1,10 @@
 # app/api/v1/endpoints/bancard.py
 import hashlib
+import hmac
 import time
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
 
@@ -29,6 +31,45 @@ def _format_amount(amount: float) -> str:
     return f"{amount:.2f}"
 
 
+def _api_url() -> str:
+    return settings.BANCARD_API_URL.strip().rstrip("/")
+
+
+def _public_key() -> str:
+    return settings.BANCARD_PUBLIC_KEY.strip()
+
+
+def _private_key() -> str:
+    return settings.BANCARD_PRIVATE_KEY.strip()
+
+
+def _return_url() -> str:
+    return settings.BANCARD_RETURN_URL.strip()
+
+
+def _cancel_url() -> str:
+    return settings.BANCARD_CANCEL_URL.strip()
+
+
+# 0. PÁGINAS DE RETORNO Y CANCELACIÓN (WebView de Bancard)
+@router.get("/return", response_class=HTMLResponse)
+def bancard_return_page():
+    return (
+        "<!DOCTYPE html><html lang='es'><head><meta charset='UTF-8'></head>"
+        "<body style='font-family:sans-serif;text-align:center;padding:40px;'>"
+        "<h3>Procesando respuesta de Bancard...</h3></body></html>"
+    )
+
+
+@router.get("/cancel", response_class=HTMLResponse)
+def bancard_cancel_page():
+    return (
+        "<!DOCTYPE html><html lang='es'><head><meta charset='UTF-8'></head>"
+        "<body style='font-family:sans-serif;text-align:center;padding:40px;'>"
+        "<h3>Operación cancelada.</h3></body></html>"
+    )
+
+
 # 1. INICIAR PAGO (Llamado desde la App Móvil Flutter)
 @router.post("/single-buy")
 def create_single_buy(
@@ -44,11 +85,12 @@ def create_single_buy(
     amount_str = _format_amount(payload.amount_pyg)
     currency = "PYG"
     description = payload.description[:20]  # Bancard exige máximo 20 caracteres
+    api_url = _api_url()
 
-    token = _md5(f"{settings.BANCARD_PRIVATE_KEY}{shop_process_id}{amount_str}{currency}")
+    token = _md5(f"{_private_key()}{shop_process_id}{amount_str}{currency}")
 
     body = {
-        "public_key": settings.BANCARD_PUBLIC_KEY,
+        "public_key": _public_key(),
         "operation": {
             "token": token,
             "shop_process_id": shop_process_id,
@@ -56,14 +98,14 @@ def create_single_buy(
             "amount": amount_str,
             "additional_data": "",
             "description": description,
-            "return_url": settings.BANCARD_RETURN_URL,
-            "cancel_url": settings.BANCARD_CANCEL_URL,
+            "return_url": _return_url(),
+            "cancel_url": _cancel_url(),
         },
     }
 
     try:
         res = requests.post(
-            f"{settings.BANCARD_API_URL}/vpos/api/0.3/single_buy",
+            f"{api_url}/vpos/api/0.3/single_buy",
             json=body,
             timeout=20,
         )
@@ -91,7 +133,7 @@ def create_single_buy(
         "status": "success",
         "shop_process_id": shop_process_id,
         "process_id": process_id,
-        "bancard_base_url": settings.BANCARD_API_URL,
+        "bancard_base_url": api_url,
     }
 
 
@@ -102,20 +144,25 @@ async def bancard_confirm_webhook(request: Request, db: Session = Depends(get_db
     op = payload.get("operation", {})
 
     shop_process_id = op.get("shop_process_id")
+    try:
+        shop_process_id_int = int(shop_process_id)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="shop_process_id inválido")
+
     amount_str = str(op.get("amount", ""))
     currency = op.get("currency", "PYG")
-    received_token = op.get("token", "")
+    received_token = str(op.get("token", ""))
     response_flag = op.get("response", "N")
     response_code = str(op.get("response_code", ""))
     response_desc = op.get("response_description", "")
 
-    expected_token = _md5(f"{settings.BANCARD_PRIVATE_KEY}{shop_process_id}confirm{amount_str}{currency}")
-    if received_token != expected_token:
+    expected_token = _md5(f"{_private_key()}{shop_process_id}confirm{amount_str}{currency}")
+    if not hmac.compare_digest(received_token, expected_token):
         raise HTTPException(status_code=400, detail="Token de confirmación inválido")
 
     payment = (
         db.query(models.BancardPayment)
-        .filter(models.BancardPayment.shop_process_id == int(shop_process_id))
+        .filter(models.BancardPayment.shop_process_id == shop_process_id_int)
         .first()
     )
 
@@ -154,36 +201,44 @@ def get_single_buy_confirmation(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(deps.get_current_active_user),
 ):
-    token = _md5(f"{settings.BANCARD_PRIVATE_KEY}{shop_process_id}get_confirmation")
+    payment = (
+        db.query(models.BancardPayment)
+        .filter(
+            models.BancardPayment.shop_process_id == shop_process_id,
+            models.BancardPayment.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not payment:
+        raise HTTPException(status_code=404, detail="Pago no encontrado")
+
+    token = _md5(f"{_private_key()}{shop_process_id}get_confirmation")
     body = {
-        "public_key": settings.BANCARD_PUBLIC_KEY,
+        "public_key": _public_key(),
         "operation": {
             "token": token,
             "shop_process_id": shop_process_id,
         },
     }
 
-    res = requests.post(
-        f"{settings.BANCARD_API_URL}/vpos/api/0.3/single_buy/confirmations",
-        json=body,
-        timeout=20,
-    )
-    data = res.json()
-
-    payment = (
-        db.query(models.BancardPayment)
-        .filter(models.BancardPayment.shop_process_id == shop_process_id)
-        .first()
-    )
+    try:
+        res = requests.post(
+            f"{_api_url()}/vpos/api/0.3/single_buy/confirmations",
+            json=body,
+            timeout=20,
+        )
+        data = res.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error de conexión con Bancard: {str(e)}")
 
     # Retornamos solo los campos permitidos por Bancard para mostrar al usuario
     conf = data.get("confirmation", {})
     return {
         "status": data.get("status"),
         "shop_process_id": shop_process_id,
-        "amount": conf.get("amount") or (payment.amount_pyg if payment else 0),
-        "response_description": conf.get("response_description") or (payment.response_description if payment else "Pendiente"),
-        "payment_status": payment.status if payment else "unknown",
+        "amount": conf.get("amount") or payment.amount_pyg,
+        "response_description": conf.get("response_description") or (payment.response_description if payment.response_description else "Pendiente"),
+        "payment_status": payment.status,
     }
 
 
@@ -195,40 +250,49 @@ def rollback_single_buy(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(deps.get_current_active_user),
 ):
-    token = _md5(f"{settings.BANCARD_PRIVATE_KEY}{shop_process_id}rollback0.00")
+    payment = (
+        db.query(models.BancardPayment)
+        .filter(
+            models.BancardPayment.shop_process_id == shop_process_id,
+            models.BancardPayment.user_id == current_user.id,
+        )
+        .first()
+    )
+    if not payment:
+        raise HTTPException(status_code=404, detail="Pago no encontrado")
+
+    token = _md5(f"{_private_key()}{shop_process_id}rollback0.00")
     body = {
-        "public_key": settings.BANCARD_PUBLIC_KEY,
+        "public_key": _public_key(),
         "operation": {
             "token": token,
             "shop_process_id": shop_process_id,
         },
     }
 
-    res = requests.post(
-        f"{settings.BANCARD_API_URL}/vpos/api/0.3/single_buy/rollback",
-        json=body,
-        timeout=20,
-    )
-    data = res.json()
-
-    if data.get("status") == "success":
-        payment = (
-            db.query(models.BancardPayment)
-            .filter(models.BancardPayment.shop_process_id == shop_process_id)
-            .first()
+    try:
+        res = requests.post(
+            f"{_api_url()}/vpos/api/0.3/single_buy/rollback",
+            json=body,
+            timeout=20,
         )
-        if payment and payment.status == "confirmed":
-            wallet = get_or_create_wallet(db, payment.user_id)
-            wallet.balance_pyg = max(0.0, wallet.balance_pyg - float(payment.amount_pyg))
-            payment.status = "rolled_back"
-            db.commit()
-            log_security_event(
-                db, "WALLET_BANCARD_ROLLBACK", current_user.email,
-                f"shop_process_id:{shop_process_id}", get_client_ip(request),
-                "WARNING", f"Rollback ejecutado por {int(payment.amount_pyg):,} ₲", current_user.id,
-            )
+        data = res.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error de conexión con Bancard: {str(e)}")
+
+    if data.get("status") == "success" and payment.status == "confirmed":
+        wallet = get_or_create_wallet(db, payment.user_id)
+        wallet.balance_pyg = max(0.0, wallet.balance_pyg - float(payment.amount_pyg))
+        payment.status = "rolled_back"
+        db.commit()
+        log_security_event(
+            db, "WALLET_BANCARD_ROLLBACK", current_user.email,
+            f"shop_process_id:{shop_process_id}", get_client_ip(request),
+            "WARNING", f"Rollback ejecutado por {int(payment.amount_pyg):,} ₲", current_user.id,
+        )
 
     return data
+
 
 # ==========================================
 # GESTIÓN DE TARJETAS Y PAGO CON TOKEN
@@ -257,33 +321,44 @@ def request_new_card(
 ):
     card_id = int(time.time() * 1000) % 2147483647
     user_id = current_user.id
-    token = _md5(f"{settings.BANCARD_PRIVATE_KEY}{card_id}{user_id}request_new_card")
+    api_url = _api_url()
+    return_url = _return_url()
+    token = _md5(f"{_private_key()}{card_id}{user_id}request_new_card")
 
     body = {
-        "public_key": settings.BANCARD_PUBLIC_KEY,
+        "public_key": _public_key(),
         "operation": {
             "token": token,
             "card_id": card_id,
             "user_id": user_id,
             "user_cell_phone": payload.user_cell_phone,
             "user_mail": current_user.email,
-            "return_url": settings.BANCARD_RETURN_URL,
+            "return_url": return_url,
         },
     }
 
-    res = requests.post(
-        f"{settings.BANCARD_API_URL}/vpos/api/0.3/cards/new",
-        json=body,
-        timeout=20,
+    try:
+        res = requests.post(
+            f"{api_url}/vpos/api/0.3/cards/new",
+            json=body,
+            timeout=20,
+        )
+        data = res.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error de conexión con Bancard: {str(e)}")
+
+    print(
+        f"[BANCARD CARDS NEW] env={settings.BANCARD_ENV} user_id={user_id} "
+        f"card_id={card_id} return_url={return_url} status={res.status_code} data={data}"
     )
-    data = res.json()
+
     if res.status_code != 200 or data.get("status") != "success":
         raise HTTPException(status_code=400, detail=data.get("messages", "Error al iniciar registro de tarjeta"))
 
     return {
         "status": "success",
         "process_id": data["process_id"],
-        "bancard_base_url": settings.BANCARD_API_URL,
+        "bancard_base_url": api_url,
     }
 
 
@@ -293,21 +368,25 @@ def get_user_cards(
     current_user: models.User = Depends(deps.get_current_active_user),
 ):
     user_id = current_user.id
-    token = _md5(f"{settings.BANCARD_PRIVATE_KEY}{user_id}request_user_cards")
+    token = _md5(f"{_private_key()}{user_id}request_user_cards")
 
     body = {
-        "public_key": settings.BANCARD_PUBLIC_KEY,
+        "public_key": _public_key(),
         "operation": {
             "token": token,
         },
     }
 
-    res = requests.post(
-        f"{settings.BANCARD_API_URL}/vpos/api/0.3/users/{user_id}/cards",
-        json=body,
-        timeout=20,
-    )
-    data = res.json()
+    try:
+        res = requests.post(
+            f"{_api_url()}/vpos/api/0.3/users/{user_id}/cards",
+            json=body,
+            timeout=20,
+        )
+        data = res.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error de conexión con Bancard: {str(e)}")
+
     print(f"[BANCARD GET CARDS] env={settings.BANCARD_ENV} user_id={user_id} status={res.status_code} data={data}")
 
     if res.status_code != 200 or data.get("status") != "success":
@@ -333,12 +412,13 @@ def charge_with_token(
     shop_process_id = int(time.time() * 1000) % 2147483647
     amount_str = _format_amount(payload.amount_pyg)
     currency = "PYG"
+    api_url = _api_url()
     token = _md5(
-        f"{settings.BANCARD_PRIVATE_KEY}{shop_process_id}charge{amount_str}{currency}{payload.alias_token}"
+        f"{_private_key()}{shop_process_id}charge{amount_str}{currency}{payload.alias_token}"
     )
 
     body = {
-        "public_key": settings.BANCARD_PUBLIC_KEY,
+        "public_key": _public_key(),
         "operation": {
             "token": token,
             "shop_process_id": shop_process_id,
@@ -347,7 +427,7 @@ def charge_with_token(
             "currency": currency,
             "additional_data": "",
             "description": payload.description[:20],
-            "return_url": settings.BANCARD_RETURN_URL,
+            "return_url": _return_url(),
             "alias_token": payload.alias_token,
             "extra_response_attributes": ["confirmation.process_id"],
         },
@@ -363,12 +443,16 @@ def charge_with_token(
     db.add(payment)
     db.commit()
 
-    res = requests.post(
-        f"{settings.BANCARD_API_URL}/vpos/api/0.3/charge",
-        json=body,
-        timeout=25,
-    )
-    data = res.json()
+    try:
+        res = requests.post(
+            f"{api_url}/vpos/api/0.3/charge",
+            json=body,
+            timeout=25,
+        )
+        data = res.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error de conexión con Bancard: {str(e)}")
+
     op = data.get("operation") or data.get("confirmation") or {}
 
     # Caso 3DS: Bancard devuelve process_id para levantar el iframe de verificación
@@ -379,7 +463,7 @@ def charge_with_token(
             "status": "requires_3ds",
             "shop_process_id": shop_process_id,
             "process_id": op["process_id"],
-            "bancard_base_url": settings.BANCARD_API_URL,
+            "bancard_base_url": api_url,
         }
 
     # Caso cobro directo sin 3DS
@@ -418,22 +502,26 @@ def delete_user_card(
     current_user: models.User = Depends(deps.get_current_active_user),
 ):
     user_id = current_user.id
-    token = _md5(f"{settings.BANCARD_PRIVATE_KEY}delete_card{user_id}{payload.alias_token}")
+    token = _md5(f"{_private_key()}delete_card{user_id}{payload.alias_token}")
 
     body = {
-        "public_key": settings.BANCARD_PUBLIC_KEY,
+        "public_key": _public_key(),
         "operation": {
             "token": token,
             "alias_token": payload.alias_token,
         },
     }
 
-    res = requests.delete(
-        f"{settings.BANCARD_API_URL}/vpos/api/0.3/users/{user_id}/cards",
-        json=body,
-        timeout=20,
-    )
-    data = res.json()
+    try:
+        res = requests.delete(
+            f"{_api_url()}/vpos/api/0.3/users/{user_id}/cards",
+            json=body,
+            timeout=20,
+        )
+        data = res.json()
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error de conexión con Bancard: {str(e)}")
+
     if res.status_code != 200 or data.get("status") != "success":
         raise HTTPException(status_code=400, detail=data.get("messages", "No se pudo eliminar la tarjeta"))
 

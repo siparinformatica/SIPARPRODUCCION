@@ -205,7 +205,7 @@ class _AuthScreenState extends State<AuthScreen> {
             e.type == DioExceptionType.receiveTimeout ||
             e.type == DioExceptionType.connectionError) {
           _errorMsg =
-              'No se pudo conectar con ${ApiClient.baseUrl}. Si estás en Render Free Tier, espera 30s mientras despierta el servidor.';
+              'No se pudo realizar la conexion, contacte con el administrador del sistema.';
         } else {
           _errorMsg =
               e.response?.data?['detail']?.toString() ??

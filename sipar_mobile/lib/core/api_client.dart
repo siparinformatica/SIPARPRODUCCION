@@ -13,7 +13,7 @@ class ApiClient {
     }
     return const String.fromEnvironment(
       'SIPAR_API_URL',
-      defaultValue: 'https://sipar-5cr6.onrender.com',
+      defaultValue: 'https://backendev.sipar.com.py',
     );
   }
 
