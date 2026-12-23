@@ -110,7 +110,8 @@ class FastAPIWebsocketAdapter:
         self._ws = websocket
 
     async def recv(self):
-        raw_msg = await self._ws.receive_text()
+        # Si no hay tráfico/Heartbeat en 3 minutos, corta la conexión fantasma
+        raw_msg = await asyncio.wait_for(self._ws.receive_text(), timeout=180.0)
         try:
             parsed = json.loads(raw_msg)
             if isinstance(parsed, list) and len(parsed) >= 4 and parsed[0] == 2 and isinstance(parsed[3], dict):
@@ -132,6 +133,9 @@ class FastAPIWebsocketAdapter:
 
     async def send(self, message):
         await self._ws.send_text(message)
+
+    async def close(self):
+        await self._ws.close()
 
 
 class ChargePointHandler(cp):
@@ -603,6 +607,25 @@ async def ocpp_endpoint(websocket: WebSocket, charge_point_id: str):
                     db.commit()
             finally:
                 db.close()
+                
+async def _marcar_offline_y_cerrar(charge_point_id: str, cp_handler):
+    if conexiones_activas.get(charge_point_id) is cp_handler:
+        del conexiones_activas[charge_point_id]
+    try:
+        await cp_handler._connection.close()
+    except Exception:
+        pass
+    db = SessionLocal()
+    try:
+        cargador = db.query(models.Charger).filter(models.Charger.serial_number == charge_point_id).first()
+        if cargador:
+            cargador.status = "fuera_de_linea"
+            for con in db.query(models.Connector).filter_by(charger_id=cargador.id).all():
+                con.status = "fuera_de_linea"
+            db.commit()
+    finally:
+        db.close()
+
 
 @router.post("/{charge_point_id}/reset")
 async def comando_reset(charge_point_id: str, tipo: str = "Soft"):
@@ -709,9 +732,18 @@ async def comando_parar_carga(charge_point_id: str, transaction_id: int = 1, con
     finally:
         db.close()
 
-    request = call.RemoteStopTransaction(transaction_id=real_tx_id)
-    response = await cargador.call(request)
-    return {"mensaje": "Comando Parada enviado", "respuesta_hardware": response.status}
+        request = call.RemoteStopTransaction(transaction_id=real_tx_id)
+    try:
+        response = await asyncio.wait_for(cargador.call(request), timeout=10.0)
+        return {"mensaje": "Comando Parada enviado", "respuesta_hardware": response.status}
+    except (asyncio.TimeoutError, Exception) as e:
+        logger.warning(f"🔴 Timeout/error enviando Stop a {charge_point_id}: {e}. Marcando fuera de línea.")
+        await _marcar_offline_y_cerrar(charge_point_id, cargador)
+        raise HTTPException(
+            status_code=504,
+            detail="El cargador no respondió y fue marcado como fuera de línea."
+        )
+
 
 @router.post("/{charge_point_id}/unlock")
 async def comando_desbloquear(charge_point_id: str, connector_id: int = 1):
